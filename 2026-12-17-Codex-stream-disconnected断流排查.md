@@ -1,11 +1,11 @@
 # Codex 报错 `stream disconnected before completion` 排查与解决记录
 
 > 日期：2026-12-17
-> 环境：Windows + 中国大陆网络 + VPN（Nano，sing-box 内核，TUN 模式）
+> 环境：Windows + 中国大陆网络 + VPN（Nano，sing-box 内核，系统代理模式）
 
 ## TL;DR（一句话）
 
-报错本质是**网络链路中断**，不是 Codex 的 bug、账号或模型问题：Codex 默认**直连** OpenAI，大陆直连不稳定，流式响应（SSE）被中途掐断 → `error decoding response body`。开 VPN（TUN 模式）让 Codex 走代理即可；衍生出「国内网站登不上」是 TUN 的 IPv6 处理错误，禁用 Nano 网卡 IPv6 解决。
+报错本质是**网络链路中断**，不是 Codex 的 bug、账号或模型问题：Codex 默认**直连** OpenAI，大陆直连不稳定，流式响应（SSE）被中途掐断 → `error decoding response body`。**最终方案：VPN 用「系统代理模式」+ Codex 配置 `respect_system_proxy = true`（兜底用 `HTTPS_PROXY` 环境变量）**；不要用 TUN 模式（会引发国内网站 IPv6 问题，见第 4 节）。
 
 ---
 
@@ -60,20 +60,43 @@ codex_core_plugins::manager: error sending request for url (https://chatgpt.com/
 
 ## 3. 解决方案（主问题）
 
-### 方法 A：VPN 切 TUN 模式（推荐，最省事）
+### ✅ 最终推荐：VPN 用「系统代理模式」+ 让 Codex 读系统代理
 
-TUN/虚拟网卡模式是透明代理，**所有流量（含 Codex）自动走代理**，无需任何 Codex 配置。
+实测最省事、且**不引发国内站问题**的方案：不创建虚拟网卡，Codex 走 VPN 的 HTTP 代理，国内网站完全不受影响。
 
-### 方法 B：让 Codex 读系统代理（系统代理模式下用）
-
-在 `~/.codex/config.toml` 追加（改动前建议备份）：
+1. VPN 客户端（Nano）切到**系统代理 / HTTP 代理模式**（不要用 TUN 模式）；
+2. 在 `~/.codex/config.toml` 追加（改动前建议备份）：
 
 ```toml
 [features]
 respect_system_proxy = true
 ```
 
-> 该配置项存在于较新版本的 Codex 二进制中（已验证 `respect_system_proxy` 字符串存在）。TUN 模式下此配置可有可无。
+3. 重启 Codex。
+
+> `respect_system_proxy` 存在于较新版本 Codex 二进制中（已验证）。作用：让 Codex 读取 Windows 系统代理，而不是默认直连。
+
+### 🛟 兜底方案：显式设置代理环境变量
+
+如果 `respect_system_proxy` 因版本/环境没生效，就给 Codex 显式指定代理（端口以 VPN 客户端显示的 HTTP 代理端口为准，本例为 `65532`）：
+
+```powershell
+# 仅当前终端生效
+$env:HTTPS_PROXY = "http://127.0.0.1:65532"
+$env:HTTP_PROXY  = "http://127.0.0.1:65532"
+$env:ALL_PROXY   = "http://127.0.0.1:65532"
+$env:NO_PROXY    = "localhost,127.0.0.1"
+
+# 永久生效（写入用户环境变量，需重开终端/应用）
+setx HTTPS_PROXY "http://127.0.0.1:65532"
+setx HTTP_PROXY  "http://127.0.0.1:65532"
+setx ALL_PROXY   "http://127.0.0.1:65532"
+setx NO_PROXY    "localhost,127.0.0.1"
+```
+
+### ⚠️ 不推荐：TUN 模式
+
+TUN 模式能让 Codex 透明走代理、零配置，但会**劫持 IPv6** 导致国内网站（bilibili 等）连接被重置（见第 4 节）。除非 VPN 只有 TUN 模式，否则优先用上面的「系统代理模式」。
 
 ### 验证（确认已走代理节点，而非 DIRECT）
 
@@ -84,15 +107,17 @@ curl.exe https://chatgpt.com/cdn-cgi/trace
 # 2. 能否到真实 OpenAI（返回 401 未授权 = 已连通）
 curl.exe -o NUL -w "%{http_code}`n" https://api.openai.com/v1/models
 
-# 3. 看 DNS（198.18.x.x = 代理 fake-ip 已接管；fd00::x 同理）
+# 3. 看 DNS（系统代理模式下走远端 DNS；198.18.x.x = fake-ip 已接管）
 Resolve-DnsName chatgpt.com
 ```
 
-实测通过后的结果示例：`cdn-cgi/trace` 返回 `loc=SG colo=SIN`（或 `loc=KR colo=ICN`），`api.openai.com` 返回 `401`，`chatgpt.com` 解析为 `198.18.0.33`（fake-ip）。
+实测通过后的结果示例：`cdn-cgi/trace` 返回 `loc=SG colo=SIN`（或 `loc=KR/JP`），`api.openai.com` 返回 `401`。
 
 ---
 
-## 4. 衍生问题：国内网站登不上（bilibili 等）
+## 4. 衍生问题：国内网站登不上（bilibili 等）——仅 TUN 模式会遇到
+
+> ✅ **若已采用第 3 节的「系统代理模式」，本节问题不会出现，可跳过。** 本节仅适用于坚持使用 TUN 模式的情况。
 
 ### 现象
 
@@ -130,22 +155,28 @@ Enable-NetAdapterBinding -Name "Nano" -ComponentID ms_tcpip6
 `Disable-NetAdapterBinding` **不是定时失效，但只作用于当前网卡实例**。VPN 每次重连/重启都会重建 `Nano` 虚拟网卡，新网卡会恢复默认的 IPv6 开启状态，问题随之复发。
 
 - 复发信号：`nano` 进程重启（PID 变化）、网卡驱动描述变化（`phantom Tunnel` ↔ `internal Tunnel`）。
-- **永久解法**（管理员 PowerShell，一次生效，重启后永久，网卡重建也不影响）：
 
-```powershell
-# 全系统禁用 IPv6（推荐，彻底）
-Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters" `
-  -Name "DisabledComponents" -Value 0xFF -Type DWord
-```
+> ⚠️ **不要用 `DisabledComponents = 0xFF` 全系统禁用 IPv6**：它会把 IPv6 回环（`::1`）和隧道接口一并关掉，而 Nano（sing-box）内核内部依赖 IPv6，会导致 **VPN 直接连不上**（实测踩坑）。
 
-改完重启一次生效。恢复 IPv6：
+**可用做法（按推荐排序）：**
 
-```powershell
-Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters" `
-  -Name "DisabledComponents" -Value 0 -Type DWord
-```
+1. 继续用 `Disable-NetAdapterBinding`（只关 Nano 网卡、不影响 VPN），复发时重跑一次即可：
+   ```powershell
+   Disable-NetAdapterBinding -Name "Nano" -ComponentID ms_tcpip6   # 管理员
+   ```
 
-> 保守做法：`0xFF` 换成 `0x20` 表示「优先 IPv4」而非彻底禁用。
+2. 想要「一次设置、重启仍生效」且不崩 VPN，可试「优先 IPv4」而非禁用（保留 IPv6，只降优先级）：
+   ```powershell
+   Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters" `
+     -Name "DisabledComponents" -Value 0x20 -Type DWord
+   ```
+   重启后验证 bilibili；若浏览器仍被 IPv6 卡住，退回做法 1。
+
+3. 若误设了 `0xFF` 导致 VPN 连不上，恢复并重启：
+   ```powershell
+   Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters" `
+     -Name "DisabledComponents" -Value 0 -Type DWord
+   ```
 
 ### 验证
 
@@ -174,9 +205,13 @@ Resolve-DnsName www.bilibili.com                     # 真实国内 IP=DIRECT �
 curl.exe -4 -sS -o NUL -w "%{http_code}\n" https://www.bilibili.com/   # 强制 IPv4
 curl.exe -6 -sS -o NUL -w "%{http_code}\n" https://www.bilibili.com/   # 强制 IPv6
 
-# —— 查看/修改网卡绑定 ——
+# —— 查看/修改网卡绑定（仅 TUN 模式需要）——
 Get-NetAdapterBinding -Name "Nano" | Where-Object ComponentID -eq ms_tcpip6
 Disable-NetAdapterBinding -Name "Nano" -ComponentID ms_tcpip6   # 管理员
+
+# —— Codex 代理环境变量兜底 ——
+$env:HTTPS_PROXY = "http://127.0.0.1:65532"
+$env:HTTP_PROXY  = "http://127.0.0.1:65532"
 ```
 
 ---
@@ -184,9 +219,11 @@ Disable-NetAdapterBinding -Name "Nano" -ComponentID ms_tcpip6   # 管理员
 ## 6. 经验总结 / 备忘
 
 1. **`error decoding response body` / `stream disconnected` = 网络层问题**，先查网络，别纠结模型/账号。
-2. **Codex 默认不读 Windows 系统代理**：要么用 TUN 模式，要么 `respect_system_proxy = true`，要么显式设 `HTTPS_PROXY/HTTP_PROXY/ALL_PROXY` 环境变量。
+2. **Codex 默认不读 Windows 系统代理**，解决优先级：**① 系统代理模式 + `respect_system_proxy = true`（最优、无副作用）**；② 兜底设 `HTTPS_PROXY/HTTP_PROXY/ALL_PROXY` 环境变量；③ TUN 模式（简单但会引发国内站 IPv6 问题）。
 3. **验证代理是否真生效**：`curl cdn-cgi/trace` 看 `loc`、`curl api.openai.com/v1/models` 看是否 401，比「感觉」可靠。
 4. **TUN 模式 + 国内站连接被重置**：十有八九是 IPv6 被隧道劫持后放行错误，先 `curl -4/-6` 二分定位，再禁用虚拟网卡 IPv6。
 5. **禁用网卡绑定必须管理员权限**：普通 PowerShell 报 `拒绝访问`（错误码 5）不是命令错了，是没提权。
 6. Nano 客户端 = sing-box 内核（配置在 `%APPDATA%\Nano\Nano\configuration.json`），TUN inbound `stack: system`、fakeip `198.18.0.0/15` + `fd00::/18`，GUI 无 IPv6 开关，故需用 Windows 网卡层禁用。
-7. **`Disable-NetAdapterBinding` 非永久**：VPN 每次重连重建 `Nano` 网卡，IPv6 绑定会被重置、问题复发。要治本用系统级 `DisabledComponents = 0xFF`（或 `0x20` 优先 IPv4），一次设置永久生效。
+7. **`Disable-NetAdapterBinding` 非永久**：VPN 每次重连重建 `Nano` 网卡，IPv6 绑定会被重置、问题复发。
+8. **别用 `DisabledComponents = 0xFF` 全关 IPv6**：会把 IPv6 回环一起关掉，Nano（sing-box）内核依赖 IPv6，导致 VPN 连不上。想「一次生效」最多用 `0x20`（优先 IPv4，保留 IPv6）。
+9. **能用系统代理模式就别用 TUN**：系统代理模式只代理 HTTP/HTTPS（Codex 恰好只需要这个），不碰 IPv6，国内站和 Codex 都正常，是最省心的方案。
